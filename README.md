@@ -58,6 +58,37 @@ Configuration (all loopback-enforced): `MONGODB_URI`
 in `workflows/`). Generated PNGs land in `outputs/` (gitignored) and are
 served at `/api/outputs/<id>.png`.
 
+### Capacity settings (per project, stored in MongoDB)
+
+Each project carries generation capacity settings, sized for an 8 GiB VRAM
+GPU (e.g. RTX 2070 / SD1.5) and enforced server-side on both
+`PATCH /api/projects/:id` (`{settings: {...}}`) and `POST /api/generate`
+(body fields `steps`/`maxConcurrent` override the project values):
+
+| profile | width×height | steps | maxConcurrent |
+| --- | --- | --- | --- |
+| `eco` | 512×512 | 15 | 2 |
+| `balanced` (default) | 1024×768 | 25 | 1 |
+| `detail` | 1280×960 | 35 | 1 |
+
+Bounds: dimensions 64–2048 (multiple of 8), steps 1–40, concurrency 1–2 —
+out-of-range values are rejected with 400. Selecting a profile supplies
+defaults for fields you don't specify. If MongoDB is offline these endpoints
+return 503 and generation is unavailable; chat keeps working.
+
+### Cleaning up outputs
+
+Generated PNGs accumulate in `outputs/`; generation records stay in MongoDB.
+To reclaim disk (records remain unless you also delete them):
+
+```sh
+rm outputs/*.png                      # image files only
+mongosh mongodb://127.0.0.1:27017/luma --eval 'db.generations.deleteMany({})'
+```
+
+The TUI (`npm run menu`) and web UI generation flows honour the active
+project's saved settings.
+
 ## Test
 
 ```sh

@@ -256,6 +256,9 @@ export function createDb(options = {}) {
     async createGeneration(doc) {
       const toInsert = { ...doc };
       if (toInsert._id) toInsert._id = new ObjectId(toInsert._id);
+      if (toInsert.projectId && isValidId(String(toInsert.projectId))) {
+        toInsert.projectId = new ObjectId(toInsert.projectId);
+      }
       if (!toInsert.createdAt) toInsert.createdAt = new Date();
       const res = await (await generationsCol()).insertOne(toInsert);
       return serializeGeneration({ ...toInsert, _id: res.insertedId });

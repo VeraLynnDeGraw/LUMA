@@ -2,3 +2,4 @@ node_modules/
 dist/
 plans/
 outputs/
+__pycache__/
