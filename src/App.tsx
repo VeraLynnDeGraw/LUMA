@@ -1,8 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ChangeEvent, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
-import { sendChat } from './api';
+import {
+  IMAGE_PLAN_PRESETS,
+  createProjectApi,
+  deleteProjectApi,
+  fetchGenerations,
+  fetchHealth,
+  fetchProjects,
+  generateImage,
+  imagePlanSystemPrompt,
+  sendChat,
+  updateProjectApi,
+  type LumaHealth,
+} from './api';
 import { DEF, KEY, clean, loadInitial, toInternal, toPersisted, uid } from './storage';
-import type { InternalProject } from './types';
+import type { Generation, InternalProject, Project } from './types';
 
 interface EphemeralLine {
   id: string;
@@ -46,6 +58,15 @@ export default function App() {
   const [name, setName] = useState(initial.projects[0].name);
   const [armed, setArmed] = useState(false);
   const [msg, setMsg] = useState('');
+  // Active image-planning style (matches scripts/luma_menu.py modes). Session-only:
+  // it shapes the outbound system prompt and is never stored in the project.
+  const [imageMode, setImageMode] = useState<string>(IMAGE_PLAN_PRESETS[0]?.id ?? 'realistic');
+  const [tab, setTab] = useState<'canvas' | 'files' | 'code'>('canvas');
+  const [health, setHealth] = useState<LumaHealth | null>(null);
+  const [generations, setGenerations] = useState<Generation[]>([]);
+  const [generating, setGenerating] = useState(false);
+  const [genNote, setGenNote] = useState('');
+  const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [ephemeral, setEphemeral] = useState<EphemeralLine[]>([]);
 
   const orbRef = useRef<HTMLCanvasElement>(null);
@@ -80,6 +101,29 @@ export default function App() {
     save(next);
   }
 
+  // MongoDB sync (best-effort; localStorage remains the offline fallback).
+  function syncProject(proj: InternalProject, patch?: Partial<Project>) {
+    const payload: Project = {
+      name: patch?.name ?? proj.name,
+      colors: patch?.colors ?? proj.colors,
+      chat: patch?.chat ?? proj.chat,
+    };
+    if (proj.mongoId) {
+      updateProjectApi(proj.mongoId, payload).catch(() => {});
+    } else {
+      createProjectApi(payload)
+        .then((created) => {
+          commit(projectsRef.current.map((x) => (x.key === proj.key ? { ...x, mongoId: created.id } : x)));
+        })
+        .catch(() => {});
+    }
+  }
+
+  function scheduleSync(proj: InternalProject, patch: Partial<Project>) {
+    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(() => syncProject(proj, patch), 500);
+  }
+
   // Reference: function show() { …; armed = false; …; paint(); }
   // The log render (greeting + stored chat) and paint() effect below are its other halves.
   function show(index: number, list: InternalProject[] = projectsRef.current) {
@@ -92,9 +136,11 @@ export default function App() {
 
   // Reference: const add = p => { projects.push(clean(p)); cur = projects.length - 1; save(); show(); };
   function add(p: unknown) {
-    const next = [...projectsRef.current, toInternal(p)];
+    const created = toInternal(p);
+    const next = [...projectsRef.current, created];
     commit(next);
     show(next.length - 1, next);
+    syncProject(created);
   }
 
   // Reference: paint() — set the --* custom properties from the current project's colors.
@@ -112,6 +158,72 @@ export default function App() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [current?.key, current?.chat, ephemeral]);
 
+  // Health indicators (MongoDB / ComfyUI / Ollama), refreshed every 15s.
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const h = await fetchHealth();
+        if (!cancelled) setHealth(h);
+      } catch {
+        if (!cancelled) setHealth({ ok: false, model: 'llama3:latest', mongo: 'down', comfyui: 'down' });
+      }
+    };
+    void load();
+    const t = setInterval(() => { void load(); }, 15000);
+    return () => { cancelled = true; clearInterval(t); };
+  }, []);
+
+  // Initial MongoDB sync: adopt server projects when present, otherwise push
+  // the localStorage projects up. Mongo down -> stay purely local.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      let serverProjects;
+      try {
+        serverProjects = await fetchProjects();
+      } catch {
+        return;
+      }
+      if (cancelled) return;
+      if (serverProjects.length === 0) {
+        const withIds: InternalProject[] = [];
+        for (const proj of projectsRef.current) {
+          try {
+            const created = await createProjectApi({ name: proj.name, colors: proj.colors, chat: proj.chat });
+            withIds.push({ ...proj, mongoId: created.id });
+          } catch {
+            withIds.push(proj);
+          }
+        }
+        if (!cancelled) commit(withIds);
+      } else {
+        const internal = serverProjects.map((proj) => ({ ...toInternal(proj), mongoId: proj.id }));
+        const curProj = projectsRef.current[curRef.current];
+        let idx = internal.findIndex((proj) => proj.mongoId === curProj?.mongoId);
+        if (idx < 0) idx = Math.min(curRef.current, internal.length - 1);
+        commit(internal);
+        show(idx, internal);
+      }
+    })();
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Generations gallery for the active (Mongo-synced) project.
+  useEffect(() => {
+    const id = current?.mongoId;
+    if (!id) {
+      setGenerations([]);
+      return;
+    }
+    let cancelled = false;
+    fetchGenerations(id)
+      .then((g) => { if (!cancelled) setGenerations(g); })
+      .catch(() => { if (!cancelled) setGenerations([]); });
+    return () => { cancelled = true; };
+  }, [current?.mongoId]);
+
   function handleListChange(e: ChangeEvent<HTMLSelectElement>) {
     show(Number(e.target.value));
   }
@@ -128,6 +240,7 @@ export default function App() {
     const next = projectsRef.current.map((p, i) => (i === curRef.current ? { ...p, name: newName } : p));
     commit(next);
     show(curRef.current, next);
+    syncProject(next[curRef.current], { name: newName });
   }
 
   function handleDelete() {
@@ -135,10 +248,13 @@ export default function App() {
       setArmed(true);
       return;
     }
+    const deleted = projectsRef.current[curRef.current];
     let next = projectsRef.current.filter((_, i) => i !== curRef.current);
     if (!next.length) next = [toInternal(clean({}))];
     commit(next);
     show(0, next);
+    if (deleted?.mongoId) deleteProjectApi(deleted.mongoId).catch(() => {});
+    if (!projectsRef.current[0]?.mongoId) syncProject(projectsRef.current[0]);
   }
 
   function handleColorInput(k: string, value: string) {
@@ -146,6 +262,7 @@ export default function App() {
       i === curRef.current ? { ...p, colors: { ...p.colors, [k]: value } } : p,
     );
     commit(next);
+    scheduleSync(next[curRef.current], { colors: next[curRef.current].colors });
   }
 
   function handleReset() {
@@ -153,6 +270,7 @@ export default function App() {
       i === curRef.current ? { ...p, colors: { ...DEF } } : p,
     );
     commit(next);
+    syncProject(next[curRef.current], { colors: { ...DEF } });
   }
 
   function handleExport() {
@@ -197,7 +315,11 @@ export default function App() {
       { id: thinkingId, who: 'LUMA', text: 'thinking…', projectKey: p.key },
     ]);
     try {
-      const reply = await sendChat([...p.chat, { role: 'user', content: text }]);
+      const reply = await sendChat([
+        { role: 'system', content: imagePlanSystemPrompt(imageMode) },
+        ...p.chat,
+        { role: 'user', content: text },
+      ]);
       if (projectsRef.current.some((proj) => proj.key === p.key)) {
         const next = projectsRef.current.map((proj) =>
           proj.key === p.key
@@ -205,6 +327,8 @@ export default function App() {
             : proj,
         );
         commit(next);
+        const savedProj = next.find((proj) => proj.key === p.key);
+        if (savedProj) syncProject(savedProj);
         if (projectsRef.current[curRef.current]?.key === p.key) show(curRef.current, next);
       }
     } catch {
@@ -213,6 +337,75 @@ export default function App() {
       );
     }
     busyRef.current = false;
+  }
+
+  // Extract the Positive/Negative sections from the latest planner reply.
+  function plannedPromptFrom(chat: InternalProject['chat']): { positive: string; negative: string } | null {
+    const section = (text: string, name: string): string => {
+      const clean = text.replace(/\*\*/g, '');
+      const lines = clean.split('\n');
+      const start = lines.findIndex((l) => l.trim().toLowerCase().startsWith(name.toLowerCase()));
+      if (start < 0) return '';
+      const firstLine = lines[start];
+      const at = firstLine.toLowerCase().indexOf(name.toLowerCase());
+      const first = firstLine.slice(at + name.length).replace(/^[:\s]+/, '').trim();
+      const parts = first ? [first] : [];
+      const header = /^(concept|positive prompt|composition|lighting|negative)\b/i;
+      for (let i = start + 1; i < lines.length; i++) {
+        if (header.test(lines[i].trim())) break;
+        if (lines[i].trim()) parts.push(lines[i].trim());
+      }
+      return parts.join(' ').replace(/^["']|["']$/g, '').trim();
+    };
+    for (let i = chat.length - 1; i >= 0; i--) {
+      const m = chat[i];
+      if (m.role !== 'assistant') continue;
+      const positive = section(m.content, 'Positive Prompt');
+      if (positive) {
+        return { positive: positive.slice(0, 4000), negative: section(m.content, 'Negative').slice(0, 2000) };
+      }
+    }
+    const lastAssistant = [...chat].reverse().find((m) => m.role === 'assistant');
+    if (lastAssistant) return { positive: lastAssistant.content.slice(0, 4000), negative: '' };
+    const lastUser = [...chat].reverse().find((m) => m.role === 'user');
+    return lastUser ? { positive: lastUser.content.slice(0, 4000), negative: '' } : null;
+  }
+
+  async function handleGenerate() {
+    const proj = projectsRef.current[curRef.current];
+    if (!proj || generating) return;
+    const planned = plannedPromptFrom(proj.chat);
+    if (!planned) {
+      setGenNote('Ask the planner for an image plan first.');
+      return;
+    }
+    if (!proj.mongoId) {
+      setGenNote('MongoDB is down - generation needs a synced project.');
+      return;
+    }
+    setGenerating(true);
+    setGenNote('Generating image in ComfyUI... (can take a minute)');
+    try {
+      const size = imageMode === 'sticker' ? { width: 1024, height: 1024 } : { width: 1024, height: 768 };
+      const gen = await generateImage({
+        projectId: proj.mongoId,
+        mode: imageMode,
+        positivePrompt: planned.positive,
+        negativePrompt: planned.negative,
+        ...size,
+      });
+      setGenNote(`Generated (${gen.mode}) - seed ${gen.seed}`);
+      try {
+        setGenerations(await fetchGenerations(proj.mongoId));
+      } catch {
+        /* gallery refreshes on next poll/navigation */
+      }
+      setTab('canvas');
+    } catch (e) {
+      setGenNote(e instanceof Error ? e.message : 'Generation failed.');
+    } finally {
+      setGenerating(false);
+    }
   }
 
   // ---- Orb canvas + pointer-following bunny (reference script, lines 146-240) ----
@@ -418,6 +611,22 @@ export default function App() {
                 <p key={l.id}>{l.who}: {l.text}</p>
               ))}
             </div>
+            <div className="row preset-row" role="group" aria-label="Image planning style">
+              <span className="preset-label">Style:</span>
+              {IMAGE_PLAN_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="preset-button"
+                  aria-pressed={imageMode === preset.id}
+                  aria-label={`Image planning style: ${preset.label}`}
+                  title={`${preset.label} preset`}
+                  onClick={() => setImageMode(preset.id)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
             <form id="chat" className="row" style={{ flexWrap: 'nowrap', marginTop: 6 }} onSubmit={handleChatSubmit}>
               <input
                 ref={msgRef}
@@ -431,6 +640,14 @@ export default function App() {
               />
               <button>Send</button>
             </form>
+            <div className="row" style={{ marginTop: 6 }}>
+              <button type="button" onClick={handleGenerate} disabled={generating}>
+                {generating ? 'Generating...' : 'Generate Image'}
+              </button>
+              {genNote && (
+                <span role="status" style={{ fontSize: 12, opacity: 0.85 }}>{genNote}</span>
+              )}
+            </div>
           </div>
         </div>
       </aside>
@@ -458,19 +675,85 @@ export default function App() {
           <p id="status" role="status">{status}</p>
         </section>
         <section className="panel tabs">
-          <input type="radio" name="t" id="t1" defaultChecked /><label htmlFor="t1">Canvas</label>
-          <input type="radio" name="t" id="t2" /><label htmlFor="t2">Files</label>
-          <input type="radio" name="t" id="t3" /><label htmlFor="t3">Code</label>
-          <div className="view v1">No image yet.</div>
-          <div className="view v2">Files aren’t connected yet.</div>
-          <div className="view v3">Code view isn’t connected yet.</div>
+          <input type="radio" name="t" id="t1" checked={tab === 'canvas'} onChange={() => setTab('canvas')} /><label htmlFor="t1">Canvas</label>
+          <input type="radio" name="t" id="t2" checked={tab === 'files'} onChange={() => setTab('files')} /><label htmlFor="t2">Files</label>
+          <input type="radio" name="t" id="t3" checked={tab === 'code'} onChange={() => setTab('code')} /><label htmlFor="t3">Code</label>
+          <div className="view v1">
+            {generations.length > 0 ? (
+              <div className="gallery">
+                {generations.map((g) => (
+                  <figure key={g.id} className="gallery-item">
+                    <img src={g.imageUrl} alt={g.positivePrompt} />
+                    <figcaption>{g.mode} · seed {g.seed} · {new Date(g.createdAt).toLocaleString()}</figcaption>
+                  </figure>
+                ))}
+              </div>
+            ) : (
+              'No image yet.'
+            )}
+          </div>
+          <div className="view v2" style={{ textAlign: 'left' }}>
+            <div>
+              <p><b>Workflows</b></p>
+              <ul>
+                {IMAGE_PLAN_PRESETS.filter((pr) => pr.id !== 'custom').map((pr) => (
+                  <li key={pr.id}>workflows/{pr.id}.json <small>{pr.label} template (Custom uses realistic)</small></li>
+                ))}
+              </ul>
+              <p style={{ marginTop: 10 }}><b>Generated outputs</b></p>
+              {generations.length > 0 ? (
+                <ul>
+                  {generations.map((g) => (
+                    <li key={g.id}>
+                      <a href={g.imageUrl} target="_blank" rel="noreferrer">{g.filename}</a>
+                      <small>{g.mode} · seed {g.seed} · {new Date(g.createdAt).toLocaleString()}</small>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>None generated for this project yet.</p>
+              )}
+              <p style={{ marginTop: 10 }}><b>Saved prompts</b></p>
+              {generations.length > 0 ? (
+                <ul>
+                  {generations.map((g) => (
+                    <li key={g.id}>{g.positivePrompt}<small>{g.mode} · {g.width}x{g.height} · seed {g.seed}</small></li>
+                  ))}
+                </ul>
+              ) : (
+                <p>No saved prompts yet - chat with the planner, then Generate Image.</p>
+              )}
+            </div>
+          </div>
+          <div className="view v3">
+            {generations[0] ? (
+              <pre className="gen-code">{JSON.stringify({
+                mode: generations[0].mode,
+                positivePrompt: generations[0].positivePrompt,
+                negativePrompt: generations[0].negativePrompt,
+                width: generations[0].width,
+                height: generations[0].height,
+                seed: generations[0].seed,
+                workflow: `workflows/${generations[0].mode === 'custom' ? 'realistic' : generations[0].mode}.json`,
+                image: generations[0].imageUrl,
+              }, null, 2)}</pre>
+            ) : (
+              'Code view isn’t connected yet.'
+            )}
+          </div>
         </section>
       </main>
 
       <aside className="col">
         <section className="panel"><h2>Agents</h2>Not connected yet.</section>
         <section className="panel"><h2>Activity</h2>Nothing recorded yet.</section>
-        <section className="panel"><h2>Resources</h2>Not connected yet.</section>
+        <section className="panel"><h2>Resources</h2>
+          <ul>
+            <li>{'MongoDB: '}<small>{health ? `${health.mongo} · 127.0.0.1:27017` : 'checking...'}</small></li>
+            <li>{'ComfyUI: '}<small>{health ? `${health.comfyui} · 127.0.0.1:8188` : 'checking...'}</small></li>
+            <li>{'Ollama: '}<small>{health ? `${health.model} · 127.0.0.1:11434` : 'checking...'}</small></li>
+          </ul>
+        </section>
       </aside>
     </div>
   );

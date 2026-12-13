@@ -31,6 +31,33 @@ npm start        # serves dist/ and the API on http://127.0.0.1:3100
 
 Open http://127.0.0.1:3100 (or :5173 in dev).
 
+## Image generation services (optional)
+
+Generation needs MongoDB (projects/generations) and ComfyUI (images), both on
+loopback. Chat/planning works with Ollama alone; `/api/health` reports each
+service as `up`/`down`, and those indicators show in the web Resources panel
+and the TUI header.
+
+```sh
+# MongoDB (skip if already running as a service):
+mongod --fork --logpath /tmp/mongod.log --dbpath ~/.local/share/mongodb --bind_ip 127.0.0.1 --port 27017
+
+# ComfyUI (from your ComfyUI checkout; checkpoint must exist under models/checkpoints):
+cd ~/ComfyUI && .venv/bin/python main.py --listen 127.0.0.1 --port 8188
+
+# Ollama:
+ollama serve && ollama pull llama3:latest
+```
+
+Configuration (all loopback-enforced): `MONGODB_URI`
+(default `mongodb://127.0.0.1:27017/luma`), `COMFYUI_BASE_URL`
+(default `http://127.0.0.1:8188`), `COMFY_CHECKPOINT`
+(default `v1-5-pruned-emaonly.safetensors`), and the workflow node mapping
+`COMFY_POSITIVE_NODE` / `COMFY_NEGATIVE_NODE` / `COMFY_SEED_NODE` /
+`COMFY_LATENT_NODE` / `COMFY_CHECKPOINT_NODE` (defaults match the templates
+in `workflows/`). Generated PNGs land in `outputs/` (gitignored) and are
+served at `/api/outputs/<id>.png`.
+
 ## Test
 
 ```sh

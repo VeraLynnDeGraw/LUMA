@@ -1,4 +1,5 @@
-// LUMA local server: static dist/ + POST /api/chat -> Ollama (llama3:latest).
+// LUMA local server: static dist/ + POST /api/chat -> Ollama (llama3:latest),
+// MongoDB-backed /api/projects + /api/generations, ComfyUI /api/generate.
 //
 // Security posture (loopback only, by design):
 // - binds 127.0.0.1 only (PORT env may override the port, default 3100; the
@@ -11,7 +12,9 @@
 // - sends no CORS headers: the app is same-origin in production (this server)
 //   and in dev (Vite proxies /api here), so cross-origin access is not needed.
 import { createServer } from 'node:http';
-import { readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { createComfyClient } from './comfy.js';
+import { createDb, isValidId, newId } from './db.js';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -20,6 +23,9 @@ const MAX_CHAT_BODY_BYTES = 1024 * 1024;
 const MAX_MESSAGES = 200;
 const MAX_MESSAGE_CHARS = 16_384;
 const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_PROJECT_BODY_BYTES = 1024 * 1024;
+const MAX_GENERATE_BODY_BYTES = 64 * 1024;
+const GENERATE_MODES = new Set(['realistic', 'surreal', 'sticker', 'custom']);
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -162,6 +168,9 @@ export function createLumaServer(options = {}) {
   }
   const ollamaModel = String(options.ollamaModel || process.env.OLLAMA_MODEL || 'llama3:latest');
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const db = options.db || createDb({ uri: options.mongoUri, timeoutMs: options.mongoTimeoutMs });
+  const comfy = options.comfy || createComfyClient({ baseUrl: options.comfyBaseUrl, workflowsDir: options.workflowsDir });
+  const outputsDir = path.resolve(options.outputsDir || path.join(here, '..', 'outputs'));
 
   async function handleChat(req, res) {
     if (req.method !== 'POST') {
@@ -220,6 +229,209 @@ export function createLumaServer(options = {}) {
     }
     // The reference client expects exactly this shape: {reply: string}.
     return sendJson(res, 200, { reply });
+  }
+
+
+  async function readJsonBody(req, res, limit) {
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      sendJson(res, 415, { error: 'Expected Content-Type: application/json.' });
+      return null;
+    }
+    let raw;
+    try {
+      raw = await readBody(req, limit);
+    } catch (err) {
+      sendJson(res, err.status || 400, { error: err.message || 'Could not read the request body.' });
+      return null;
+    }
+    try {
+      return JSON.parse(raw);
+    } catch {
+      sendJson(res, 400, { error: 'Request body is not valid JSON.' });
+      return null;
+    }
+  }
+
+  function sendDbError(res, err) {
+    return sendJson(res, err.status || 500, { error: err.status ? err.message : 'Internal server error.' });
+  }
+
+  function isPlainObject(v) {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+  }
+
+  async function handleProjects(req, res, pathname) {
+    const genMatch = pathname.match(/^\/api\/projects\/([^/]+)\/generations$/);
+    const projMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    try {
+      if (pathname === '/api/projects') {
+        if (req.method === 'GET') {
+          return sendJson(res, 200, { projects: await db.listProjects() });
+        }
+        if (req.method === 'POST') {
+          const body = await readJsonBody(req, res, MAX_PROJECT_BODY_BYTES);
+          if (body === null) return;
+          if (!isPlainObject(body)) return sendJson(res, 400, { error: 'Expected a project object.' });
+          return sendJson(res, 201, { project: await db.createProject(body) });
+        }
+        res.setHeader('allow', 'GET, POST');
+        return sendJson(res, 405, { error: 'Method not allowed.' });
+      }
+
+      const rawId = (genMatch || projMatch)[1];
+      let id;
+      try {
+        id = decodeURIComponent(rawId);
+      } catch {
+        return sendJson(res, 400, { error: 'Invalid project id.' });
+      }
+      if (!isValidId(id)) return sendJson(res, 400, { error: 'Invalid project id.' });
+
+      if (genMatch) {
+        if (req.method !== 'GET') {
+          res.setHeader('allow', 'GET');
+          return sendJson(res, 405, { error: 'Method not allowed. Use GET.' });
+        }
+        if (!(await db.getProject(id))) return sendJson(res, 404, { error: 'Project not found.' });
+        return sendJson(res, 200, { generations: await db.listGenerations(id) });
+      }
+
+      if (req.method === 'PATCH') {
+        const body = await readJsonBody(req, res, MAX_PROJECT_BODY_BYTES);
+        if (body === null) return;
+        if (!isPlainObject(body)) return sendJson(res, 400, { error: 'Expected a project patch object.' });
+        const updated = await db.updateProject(id, body);
+        if (!updated) return sendJson(res, 404, { error: 'Project not found.' });
+        return sendJson(res, 200, { project: updated });
+      }
+      if (req.method === 'DELETE') {
+        const deleted = await db.deleteProject(id);
+        if (!deleted) return sendJson(res, 404, { error: 'Project not found.' });
+        return sendJson(res, 200, { ok: true, id });
+      }
+      res.setHeader('allow', 'PATCH, DELETE');
+      return sendJson(res, 405, { error: 'Method not allowed.' });
+    } catch (err) {
+      return sendDbError(res, err);
+    }
+  }
+
+  async function handleGenerate(req, res) {
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'POST');
+      return sendJson(res, 405, { error: 'Method not allowed. Use POST.' });
+    }
+    const body = await readJsonBody(req, res, MAX_GENERATE_BODY_BYTES);
+    if (body === null) return;
+    if (!isPlainObject(body)) return sendJson(res, 400, { error: 'Expected a generation request object.' });
+
+    const { projectId, mode } = body;
+    if (!isValidId(projectId)) return sendJson(res, 400, { error: 'projectId must be a valid project id.' });
+    if (!GENERATE_MODES.has(mode)) {
+      return sendJson(res, 400, { error: `mode must be one of: ${[...GENERATE_MODES].join(', ')}.` });
+    }
+    const positivePrompt = typeof body.positivePrompt === 'string' ? body.positivePrompt.trim() : '';
+    if (!positivePrompt || positivePrompt.length > 4000) {
+      return sendJson(res, 400, { error: 'positivePrompt is required (max 4000 chars).' });
+    }
+    const negativePrompt = typeof body.negativePrompt === 'string' ? body.negativePrompt : '';
+    if (negativePrompt.length > 2000) return sendJson(res, 400, { error: 'negativePrompt is too long (max 2000 chars).' });
+    const width = body.width ?? 1024;
+    const height = body.height ?? (mode === 'sticker' ? 1024 : 768);
+    for (const [label, v] of [['width', width], ['height', height]]) {
+      if (!Number.isInteger(v) || v < 64 || v > 2048 || v % 8 !== 0) {
+        return sendJson(res, 400, { error: `${label} must be a multiple of 8 between 64 and 2048.` });
+      }
+    }
+    let seed = body.seed;
+    if (seed === undefined) seed = Math.floor(Math.random() * 2147483647);
+    if (!Number.isInteger(seed) || seed < 0 || seed > Number.MAX_SAFE_INTEGER) {
+      return sendJson(res, 400, { error: 'seed must be a non-negative integer.' });
+    }
+
+    let project;
+    try {
+      project = await db.getProject(projectId);
+    } catch (err) {
+      return sendDbError(res, err);
+    }
+    if (!project) return sendJson(res, 404, { error: 'Project not found.' });
+
+    let result;
+    try {
+      result = await comfy.generate({ mode, positivePrompt, negativePrompt, width, height, seed });
+    } catch (err) {
+      return sendJson(res, err.status || 502, { error: err.message || 'ComfyUI generation failed.' });
+    }
+
+    const generationId = newId();
+    const filename = `${generationId}.png`;
+    try {
+      await mkdir(outputsDir, { recursive: true });
+      await writeFile(path.join(outputsDir, filename), result.bytes);
+    } catch {
+      return sendJson(res, 500, { error: 'Could not save the generated image.' });
+    }
+    let record;
+    try {
+      record = await db.createGeneration({
+        _id: generationId,
+        projectId,
+        mode,
+        positivePrompt,
+        negativePrompt,
+        width,
+        height,
+        seed,
+        filename,
+        imageUrl: `/api/outputs/${filename}`,
+        comfyPromptId: result.promptId ?? null,
+      });
+    } catch (err) {
+      await unlink(path.join(outputsDir, filename)).catch(() => {});
+      return sendDbError(res, err);
+    }
+    return sendJson(res, 201, { id: record.id, imageUrl: record.imageUrl, seed, mode });
+  }
+
+  async function handleOutput(req, res, pathname) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.setHeader('allow', 'GET, HEAD');
+      return sendJson(res, 405, { error: 'Method not allowed.' });
+    }
+    const headOnly = req.method === 'HEAD';
+    let filename;
+    try {
+      filename = decodeURIComponent(pathname.slice('/api/outputs/'.length));
+    } catch {
+      return sendJson(res, 400, { error: 'Invalid output filename.' });
+    }
+    if (
+      !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(filename) ||
+      filename.includes('..') ||
+      !filename.endsWith('.png')
+    ) {
+      return sendJson(res, 400, { error: 'Invalid output filename.' });
+    }
+    const candidate = path.resolve(outputsDir, filename);
+    if (!candidate.startsWith(outputsDir + path.sep)) {
+      return sendJson(res, 400, { error: 'Invalid output filename.' });
+    }
+    let body;
+    try {
+      body = await readFile(candidate);
+    } catch {
+      return sendJson(res, 404, { error: 'Not found.' });
+    }
+    res.writeHead(200, {
+      'content-type': 'image/png',
+      'content-length': body.length,
+      'cache-control': 'public, max-age=31536000, immutable',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    });
+    res.end(headOnly ? undefined : body);
   }
 
   async function handleStatic(req, res, pathname) {
@@ -295,14 +507,30 @@ export function createLumaServer(options = {}) {
           res.setHeader('allow', 'GET');
           return sendJson(res, 405, { error: 'Method not allowed. Use GET.' });
         }
-        return sendJson(res, 200, { ok: true, model: ollamaModel });
+        const [mongoUp, comfyUp] = await Promise.all([
+          Promise.resolve(db.ping()).catch(() => false),
+          Promise.resolve(comfy.health()).catch(() => false),
+        ]);
+        return sendJson(res, 200, {
+          ok: true,
+          model: ollamaModel,
+          mongo: mongoUp ? 'up' : 'down',
+          comfyui: comfyUp ? 'up' : 'down',
+        });
       }
+      if (pathname === '/api/projects' || pathname.startsWith('/api/projects/')) {
+        return await handleProjects(req, res, pathname);
+      }
+      if (pathname === '/api/generate') return await handleGenerate(req, res);
+      if (pathname.startsWith('/api/outputs/')) return await handleOutput(req, res, pathname);
       if (pathname === '/api' || pathname.startsWith('/api/')) {
         return sendJson(res, 404, { error: 'Not found.' });
       }
       return await handleStatic(req, res, pathname);
     } catch (err) {
-      if (!res.headersSent) return sendJson(res, 500, { error: 'Internal server error.' });
+      if (!res.headersSent) {
+        return sendJson(res, err.status || 500, { error: err.status ? err.message : 'Internal server error.' });
+      }
       res.destroy(err);
     }
   });
