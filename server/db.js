@@ -47,6 +47,69 @@ function cleanChat(value) {
     .map((m) => ({ role: m.role, content: m.content }));
 }
 
+/** Capacity/generation profiles sized for an 8 GiB VRAM GPU (SD1.5 class). */
+export const GENERATION_PROFILES = {
+  eco: { profile: 'eco', width: 512, height: 512, steps: 15, maxConcurrent: 2 },
+  balanced: { profile: 'balanced', width: 1024, height: 768, steps: 25, maxConcurrent: 1 },
+  detail: { profile: 'detail', width: 1280, height: 960, steps: 35, maxConcurrent: 1 },
+};
+export const SETTINGS_BOUNDS = {
+  minDim: 64,
+  maxDim: 2048,
+  steps: [1, 40],
+  maxConcurrent: [1, 2],
+};
+
+export function defaultSettings() {
+  return { ...GENERATION_PROFILES.balanced };
+}
+
+function settingsError(message) {
+  const err = new Error(message);
+  err.status = 400;
+  return err;
+}
+
+/**
+ * Validate/merge capacity settings over `base`. Selecting a profile supplies
+ * defaults for any field not explicitly provided. Out-of-bounds values throw
+ * a 400 error (surfaced by the routes). Bounds suit an 8 GiB VRAM GPU.
+ */
+export function cleanSettings(input, base = defaultSettings()) {
+  if (input === undefined) return { ...base };
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw settingsError('settings must be an object.');
+  }
+  const out = { ...base };
+  if ('profile' in input) {
+    const profile = GENERATION_PROFILES[input.profile];
+    if (!profile) {
+      throw settingsError(`settings.profile must be one of: ${Object.keys(GENERATION_PROFILES).join(', ')}.`);
+    }
+    out.profile = input.profile;
+    for (const k of ['width', 'height', 'steps', 'maxConcurrent']) {
+      if (!(k in input)) out[k] = profile[k];
+    }
+  }
+  for (const k of ['width', 'height']) {
+    if (k in input) out[k] = input[k];
+    const v = out[k];
+    if (!Number.isInteger(v) || v < SETTINGS_BOUNDS.minDim || v > SETTINGS_BOUNDS.maxDim || v % 8 !== 0) {
+      throw settingsError(`settings.${k} must be a multiple of 8 between ${SETTINGS_BOUNDS.minDim} and ${SETTINGS_BOUNDS.maxDim}.`);
+    }
+  }
+  if ('steps' in input) out.steps = input.steps;
+  if (!Number.isInteger(out.steps) || out.steps < SETTINGS_BOUNDS.steps[0] || out.steps > SETTINGS_BOUNDS.steps[1]) {
+    throw settingsError(`settings.steps must be an integer between ${SETTINGS_BOUNDS.steps[0]} and ${SETTINGS_BOUNDS.steps[1]}.`);
+  }
+  if ('maxConcurrent' in input) out.maxConcurrent = input.maxConcurrent;
+  const [ccMin, ccMax] = SETTINGS_BOUNDS.maxConcurrent;
+  if (!Number.isInteger(out.maxConcurrent) || out.maxConcurrent < ccMin || out.maxConcurrent > ccMax) {
+    throw settingsError(`settings.maxConcurrent must be an integer between ${ccMin} and ${ccMax}.`);
+  }
+  return out;
+}
+
 /** Sanitise a full project input (POST) or a partial patch (PATCH). */
 export function cleanProjectInput(input, { partial = false } = {}) {
   const src = typeof input === 'object' && input !== null ? input : {};
@@ -59,6 +122,9 @@ export function cleanProjectInput(input, { partial = false } = {}) {
   }
   if (!partial || 'chat' in src) {
     out.chat = cleanChat(src.chat);
+  }
+  if (!partial) {
+    out.settings = cleanSettings(src.settings);
   }
   return out;
 }
@@ -74,6 +140,7 @@ export function serializeProject(doc) {
     name: doc.name,
     colors: doc.colors,
     chat: doc.chat,
+    settings: doc.settings ? cleanSettings(doc.settings) : defaultSettings(),
     createdAt: iso(doc.createdAt),
     updatedAt: iso(doc.updatedAt),
   };
@@ -89,6 +156,7 @@ export function serializeGeneration(doc) {
     width: doc.width,
     height: doc.height,
     seed: doc.seed,
+    steps: doc.steps ?? null,
     filename: doc.filename,
     imageUrl: doc.imageUrl,
     comfyPromptId: doc.comfyPromptId ?? null,
@@ -168,7 +236,12 @@ export function createDb(options = {}) {
       return doc ? serializeProject(doc) : null;
     },
     async updateProject(id, patch) {
+      const existing = await (await projectsCol()).findOne({ _id: new ObjectId(id) });
+      if (!existing) return null;
       const clean = cleanProjectInput(patch, { partial: true });
+      if (patch && typeof patch === 'object' && 'settings' in patch) {
+        clean.settings = cleanSettings(patch.settings, existing.settings || defaultSettings());
+      }
       const doc = await (await projectsCol()).findOneAndUpdate(
         { _id: new ObjectId(id) },
         { $set: { ...clean, updatedAt: new Date() } },
@@ -225,7 +298,11 @@ export function createMemoryDb() {
     async updateProject(id, patch) {
       const doc = projects.get(id);
       if (!doc) return null;
-      const updated = { ...doc, ...cleanProjectInput(patch, { partial: true }), updatedAt: new Date() };
+      const clean = cleanProjectInput(patch, { partial: true });
+      if (patch && typeof patch === 'object' && 'settings' in patch) {
+        clean.settings = cleanSettings(patch.settings, doc.settings || defaultSettings());
+      }
+      const updated = { ...doc, ...clean, updatedAt: new Date() };
       projects.set(id, updated);
       return serializeProject(updated);
     },

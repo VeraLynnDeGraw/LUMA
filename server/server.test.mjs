@@ -243,6 +243,7 @@ test('projects CRUD over stubbed Mongo storage (cleaning + validation)', async (
   assert.equal(project.chat.length, 1, 'non user/assistant chat entries are dropped');
   assert.equal(project.injected, undefined);
   savedProjectId = project.id;
+  assert.deepEqual(project.settings, { profile: 'balanced', width: 1024, height: 768, steps: 25, maxConcurrent: 1 });
 
   const list = await raw(lumaPort, { path: '/api/projects' });
   assert.equal(list.status, 200);
@@ -255,6 +256,22 @@ test('projects CRUD over stubbed Mongo storage (cleaning + validation)', async (
   });
   assert.equal(patched.status, 200);
   assert.equal(JSON.parse(patched.body).project.name, 'Beta');
+
+  const patchSettings = (settings) => raw(lumaPort, {
+    method: 'PATCH', path: `/api/projects/${savedProjectId}`,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ settings }),
+  });
+  const eco = JSON.parse((await patchSettings({ profile: 'eco' })).body).project;
+  assert.deepEqual(eco.settings, { profile: 'eco', width: 512, height: 512, steps: 15, maxConcurrent: 2 });
+  const detail = JSON.parse((await patchSettings({ profile: 'detail', width: 640 })).body).project;
+  assert.equal(detail.settings.width, 640, 'explicit field overrides profile default');
+  assert.equal(detail.settings.height, 960);
+  assert.equal(detail.settings.steps, 35);
+  assert.equal((await patchSettings({ width: 100 })).status, 400, 'width must be multiple of 8 in 64..2048');
+  assert.equal((await patchSettings({ steps: 41 })).status, 400, 'steps capped at 40 (8 GiB VRAM)');
+  assert.equal((await patchSettings({ maxConcurrent: 3 })).status, 400, 'concurrency capped at 2 (8 GiB VRAM)');
+  assert.equal((await patchSettings({ profile: 'huge' })).status, 400, 'unknown profile');
 
   const badId = await raw(lumaPort, {
     method: 'PATCH', path: '/api/projects/nope',
@@ -282,6 +299,13 @@ test('POST /api/generate validates, writes PNG, records generation; outputs are 
   assert.equal((await post({ ...base, projectId: 'f'.repeat(24) })).status, 404, 'unknown project');
   assert.equal((await raw(lumaPort, { method: 'POST', path: '/api/generate', headers: { 'content-type': 'text/plain' }, body: '{}' })).status, 415);
 
+  const resetSettings = await raw(lumaPort, {
+    method: 'PATCH', path: `/api/projects/${savedProjectId}`,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ settings: { profile: 'balanced' } }),
+  });
+  assert.equal(resetSettings.status, 200, resetSettings.body);
+
   const okRes = await post(base);
   assert.equal(okRes.status, 201, okRes.body);
   const gen = JSON.parse(okRes.body);
@@ -299,6 +323,28 @@ test('POST /api/generate validates, writes PNG, records generation; outputs are 
   assert.equal(records.length, 1);
   assert.equal(records[0].positivePrompt, 'a lighthouse');
   assert.equal(records[0].seed, 42);
+  assert.equal(records[0].steps, 25, 'default balanced profile steps recorded');
+
+  // Capacity settings on the project drive a request that omits dimensions/steps.
+  const ecoPatch = await raw(lumaPort, {
+    method: 'PATCH', path: `/api/projects/${savedProjectId}`,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ settings: { profile: 'eco' } }),
+  });
+  assert.equal(ecoPatch.status, 200, ecoPatch.body);
+  comfyCalls.length = 0;
+  const settingsDriven = await post({ projectId: savedProjectId, mode: 'surreal', positivePrompt: 'settings driven' });
+  assert.equal(settingsDriven.status, 201, settingsDriven.body);
+  assert.equal(comfyCalls.length, 1);
+  assert.equal(comfyCalls[0].width, 512);
+  assert.equal(comfyCalls[0].height, 512);
+  assert.equal(comfyCalls[0].steps, 15);
+  assert.equal(comfyCalls[0].maxConcurrent, 2);
+  assert.equal((await post({ ...base, steps: 99 })).status, 400, 'steps override validated');
+  assert.equal((await post({ ...base, maxConcurrent: 9 })).status, 400, 'maxConcurrent override validated');
+  const gens2 = JSON.parse((await raw(lumaPort, { path: `/api/projects/${savedProjectId}/generations` })).body).generations;
+  assert.equal(gens2.length, 2);
+  assert.equal(gens2[0].steps, 15, 'latest generation carries eco steps');
 
   const traversal = await raw(lumaPort, { path: '/api/outputs/..%2fsecret.txt' });
   assert.notEqual(traversal.status, 200);
@@ -358,7 +404,7 @@ test('comfy client submits workflow, polls history, downloads image (stub ComfyU
     });
     assert.equal(await client.health(), true);
     const out = await client.generate({
-      mode: 'sticker', positivePrompt: 'POS', negativePrompt: 'NEG', width: 512, height: 512, seed: 7,
+      mode: 'sticker', positivePrompt: 'POS', negativePrompt: 'NEG', width: 512, height: 512, seed: 7, steps: 20,
     });
     assert.equal(out.promptId, 'pid-123');
     assert.equal(out.bytes.toString(), PNG_STUB);
@@ -367,6 +413,53 @@ test('comfy client submits workflow, polls history, downloads image (stub ComfyU
     assert.equal(submitted.prompt['3'].inputs.seed, 7);
     assert.equal(submitted.prompt['4'].inputs.ckpt_name, 'test-ckpt.safetensors');
     assert.equal(submitted.prompt['5'].inputs.width, 512);
+    assert.equal(submitted.prompt['3'].inputs.steps, 20, 'steps injected into KSampler');
+  } finally {
+    await close(stubComfy);
+  }
+});
+
+test('comfy client queues when maxConcurrent=1 (stub ComfyUI)', async () => {
+  let activeNow = 0;
+  let maxSeen = 0;
+  let counter = 0;
+  const stubComfy = createHttpServer(async (req, res) => {
+    if (req.url === '/prompt' && req.method === 'POST') {
+      let body = '';
+      for await (const c of req) body += c;
+      activeNow += 1;
+      maxSeen = Math.max(maxSeen, activeNow);
+      const pid = `pid-q${++counter}`;
+      await new Promise((r) => setTimeout(r, 80));
+      activeNow -= 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ prompt_id: pid }));
+    }
+    if (req.url.startsWith('/history/')) {
+      const pid = decodeURIComponent(req.url.slice('/history/'.length));
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        [pid]: { status: { status_str: 'success' }, outputs: { 9: { images: [{ filename: 'o.png', subfolder: '', type: 'output' }] } } },
+      }));
+    }
+    if (req.url.startsWith('/view?')) {
+      res.writeHead(200, { 'content-type': 'image/png' });
+      return res.end(PNG_STUB);
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  const comfyPort = await listen(stubComfy);
+  try {
+    const client = createComfyClient({
+      baseUrl: `http://127.0.0.1:${comfyPort}`, pollIntervalMs: 10, timeoutMs: 5000,
+    });
+    const mk = (seed) => client.generate({
+      mode: 'realistic', positivePrompt: 'P', negativePrompt: '', width: 512, height: 512, seed, maxConcurrent: 1,
+    });
+    const results = await Promise.all([mk(1), mk(2)]);
+    assert.equal(results.length, 2);
+    assert.equal(maxSeen, 1, 'second submission must wait for the first to finish');
   } finally {
     await close(stubComfy);
   }

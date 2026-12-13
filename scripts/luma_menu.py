@@ -566,12 +566,28 @@ def action_generate(state):
         return ["Ask the Image Planner for a plan first, then Generate."]
 
     mode = state["mode"]
-    width, height = (1024, 1024) if mode == "sticker" else (1024, 768)
+    # Capacity settings persisted on the project (MongoDB) supply defaults;
+    # falls back to mode-based sizes when the project has none.
+    settings = project.get("settings") if isinstance(project.get("settings"), dict) else {}
+    def _int_setting(key, fallback):
+        try:
+            return int(settings.get(key))
+        except (TypeError, ValueError):
+            return fallback
+
+    width = _int_setting("width", 1024)
+    height = _int_setting("height", 1024 if mode == "sticker" else 768)
+    payload = {"projectId": project["id"], "mode": mode,
+               "positivePrompt": positive, "negativePrompt": negative,
+               "width": width, "height": height}
+    for key in ("steps", "maxConcurrent"):
+        if key in settings:
+            payload[key] = _int_setting(key, None)
+            if payload[key] is None:
+                del payload[key]
     ok, status, data, err = http_json(
         "POST", SERVER_URL + "/api/generate",
-        body_obj={"projectId": project["id"], "mode": mode,
-                  "positivePrompt": positive, "negativePrompt": negative,
-                  "width": width, "height": height},
+        body_obj=payload,
         extra_headers={"Host": "127.0.0.1:3100", "Origin": SERVER_URL},
         timeout=240,
     )
@@ -593,8 +609,8 @@ def action_view_generations(state):
     lines = ["$ generations for project %r (%s): %d"
              % (project.get("name"), project["id"], len(gens))]
     for g in gens:
-        lines.append("- %s | %s | seed %s | %s | %s"
-                     % (g.get("filename"), g.get("mode"), g.get("seed"),
+        lines.append("- %s | %s | seed %s | steps %s | %s | %s"
+                     % (g.get("filename"), g.get("mode"), g.get("seed"), g.get("steps"),
                         g.get("createdAt"), str(g.get("positivePrompt"))[:90]))
     if not gens:
         lines.append("(none yet - use Generate image from last plan)")

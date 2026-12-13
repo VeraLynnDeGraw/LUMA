@@ -337,19 +337,8 @@ export function createLumaServer(options = {}) {
     }
     const negativePrompt = typeof body.negativePrompt === 'string' ? body.negativePrompt : '';
     if (negativePrompt.length > 2000) return sendJson(res, 400, { error: 'negativePrompt is too long (max 2000 chars).' });
-    const width = body.width ?? 1024;
-    const height = body.height ?? (mode === 'sticker' ? 1024 : 768);
-    for (const [label, v] of [['width', width], ['height', height]]) {
-      if (!Number.isInteger(v) || v < 64 || v > 2048 || v % 8 !== 0) {
-        return sendJson(res, 400, { error: `${label} must be a multiple of 8 between 64 and 2048.` });
-      }
-    }
-    let seed = body.seed;
-    if (seed === undefined) seed = Math.floor(Math.random() * 2147483647);
-    if (!Number.isInteger(seed) || seed < 0 || seed > Number.MAX_SAFE_INTEGER) {
-      return sendJson(res, 400, { error: 'seed must be a non-negative integer.' });
-    }
-
+    // Project capacity settings (MongoDB) supply defaults; explicit body
+    // fields override them. Resolved values are bounds-checked below.
     let project;
     try {
       project = await db.getProject(projectId);
@@ -357,10 +346,31 @@ export function createLumaServer(options = {}) {
       return sendDbError(res, err);
     }
     if (!project) return sendJson(res, 404, { error: 'Project not found.' });
+    const settings = project.settings || {};
+    const width = body.width ?? settings.width ?? 1024;
+    const height = body.height ?? settings.height ?? (mode === 'sticker' ? 1024 : 768);
+    const steps = body.steps ?? settings.steps;
+    const maxConcurrent = body.maxConcurrent ?? settings.maxConcurrent;
+    for (const [label, v] of [['width', width], ['height', height]]) {
+      if (!Number.isInteger(v) || v < 64 || v > 2048 || v % 8 !== 0) {
+        return sendJson(res, 400, { error: `${label} must be a multiple of 8 between 64 and 2048.` });
+      }
+    }
+    if (steps !== undefined && (!Number.isInteger(steps) || steps < 1 || steps > 40)) {
+      return sendJson(res, 400, { error: 'steps must be an integer between 1 and 40.' });
+    }
+    if (maxConcurrent !== undefined && (!Number.isInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 2)) {
+      return sendJson(res, 400, { error: 'maxConcurrent must be an integer between 1 and 2.' });
+    }
+    let seed = body.seed;
+    if (seed === undefined) seed = Math.floor(Math.random() * 2147483647);
+    if (!Number.isInteger(seed) || seed < 0 || seed > Number.MAX_SAFE_INTEGER) {
+      return sendJson(res, 400, { error: 'seed must be a non-negative integer.' });
+    }
 
     let result;
     try {
-      result = await comfy.generate({ mode, positivePrompt, negativePrompt, width, height, seed });
+      result = await comfy.generate({ mode, positivePrompt, negativePrompt, width, height, seed, steps, maxConcurrent });
     } catch (err) {
       return sendJson(res, err.status || 502, { error: err.message || 'ComfyUI generation failed.' });
     }
@@ -384,6 +394,7 @@ export function createLumaServer(options = {}) {
         width,
         height,
         seed,
+        steps: steps ?? null,
         filename,
         imageUrl: `/api/outputs/${filename}`,
         comfyPromptId: result.promptId ?? null,

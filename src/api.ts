@@ -145,6 +145,8 @@ export interface GenerateRequest {
   width: number;
   height: number;
   seed?: number;
+  steps?: number;
+  maxConcurrent?: number;
 }
 
 export function generateImage(req: GenerateRequest): Promise<{ id: string; imageUrl: string; seed: number; mode: string }> {

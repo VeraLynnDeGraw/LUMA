@@ -13,8 +13,19 @@ import {
   updateProjectApi,
   type LumaHealth,
 } from './api';
-import { DEF, KEY, clean, loadInitial, toInternal, toPersisted, uid } from './storage';
-import type { Generation, InternalProject, Project } from './types';
+import {
+  DEF,
+  GENERATION_PROFILES,
+  KEY,
+  clean,
+  cleanSettings,
+  defaultSettings,
+  loadInitial,
+  toInternal,
+  toPersisted,
+  uid,
+} from './storage';
+import type { Generation, GenerationSettings, InternalProject, Project } from './types';
 
 interface EphemeralLine {
   id: string;
@@ -66,6 +77,8 @@ export default function App() {
   const [generations, setGenerations] = useState<Generation[]>([]);
   const [generating, setGenerating] = useState(false);
   const [genNote, setGenNote] = useState('');
+  const [chatExpanded, setChatExpanded] = useState(false);
+  const [draftSettings, setDraftSettings] = useState<GenerationSettings>(() => defaultSettings());
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [ephemeral, setEphemeral] = useState<EphemeralLine[]>([]);
 
@@ -107,6 +120,7 @@ export default function App() {
       name: patch?.name ?? proj.name,
       colors: patch?.colors ?? proj.colors,
       chat: patch?.chat ?? proj.chat,
+      settings: patch?.settings ?? proj.settings,
     };
     if (proj.mongoId) {
       updateProjectApi(proj.mongoId, payload).catch(() => {});
@@ -190,7 +204,7 @@ export default function App() {
         const withIds: InternalProject[] = [];
         for (const proj of projectsRef.current) {
           try {
-            const created = await createProjectApi({ name: proj.name, colors: proj.colors, chat: proj.chat });
+            const created = await createProjectApi({ name: proj.name, colors: proj.colors, chat: proj.chat, settings: proj.settings });
             withIds.push({ ...proj, mongoId: created.id });
           } catch {
             withIds.push(proj);
@@ -209,6 +223,11 @@ export default function App() {
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (current) setDraftSettings(cleanSettings(current.settings));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [current?.key, current?.mongoId, current?.settings]);
 
   // Generations gallery for the active (Mongo-synced) project.
   useEffect(() => {
@@ -263,6 +282,17 @@ export default function App() {
     );
     commit(next);
     scheduleSync(next[curRef.current], { colors: next[curRef.current].colors });
+  }
+
+  function applySettings() {
+    const cleaned = cleanSettings(draftSettings);
+    const next = projectsRef.current.map((proj, i) =>
+      i === curRef.current ? { ...proj, settings: cleaned } : proj,
+    );
+    commit(next);
+    setDraftSettings(cleaned);
+    syncProject(next[curRef.current], { settings: cleaned });
+    setStatus(`Generation settings saved (${cleaned.profile}, ${cleaned.width}x${cleaned.height}, ${cleaned.steps} steps).`);
   }
 
   function handleReset() {
@@ -386,13 +416,19 @@ export default function App() {
     setGenerating(true);
     setGenNote('Generating image in ComfyUI... (can take a minute)');
     try {
-      const size = imageMode === 'sticker' ? { width: 1024, height: 1024 } : { width: 1024, height: 768 };
+      const cs = proj.settings;
+      const size = {
+        width: cs?.width ?? 1024,
+        height: cs?.height ?? (imageMode === 'sticker' ? 1024 : 768),
+      };
       const gen = await generateImage({
         projectId: proj.mongoId,
         mode: imageMode,
         positivePrompt: planned.positive,
         negativePrompt: planned.negative,
         ...size,
+        steps: cs?.steps,
+        maxConcurrent: cs?.maxConcurrent,
       });
       setGenNote(`Generated (${gen.mode}) - seed ${gen.seed}`);
       try {
@@ -602,7 +638,7 @@ export default function App() {
             <path d="M64 89a16 16 0 1 0 11 27 13 13 0 0 1-11-27z" style={{ fill: 'var(--glow)' }} />
           </svg>
           <div style={{ flex: 1, minWidth: 0, border: '1px solid var(--line)', borderRadius: '14px 14px 14px 4px', padding: 8 }}>
-            <div id="log" ref={logRef} aria-live="polite" style={{ maxHeight: 220, overflow: 'auto', overflowWrap: 'anywhere' }}>
+            <div id="log" ref={logRef} aria-live="polite" style={{ maxHeight: chatExpanded ? 520 : 220, overflow: 'auto', overflowWrap: 'anywhere' }}>
               <p>LUMA: Hello. What shall we make?</p>
               {current.chat.map((m, i) => (
                 <p key={i}>{m.role === 'user' ? 'You' : 'LUMA'}: {m.content}</p>
@@ -644,6 +680,14 @@ export default function App() {
               <button type="button" onClick={handleGenerate} disabled={generating}>
                 {generating ? 'Generating...' : 'Generate Image'}
               </button>
+              <button
+                type="button"
+                aria-pressed={chatExpanded}
+                onClick={() => setChatExpanded((v) => !v)}
+                title={chatExpanded ? 'Shrink the chat transcript' : 'Expand the chat transcript'}
+              >
+                {chatExpanded ? 'Compact Chat' : 'Expand Chat'}
+              </button>
               {genNote && (
                 <span role="status" style={{ fontSize: 12, opacity: 0.85 }}>{genNote}</span>
               )}
@@ -671,6 +715,37 @@ export default function App() {
             <label className="file">Import project{' '}
               <input type="file" id="import" accept=".json" style={{ maxWidth: 190 }} onChange={handleImport} />
             </label>
+          </div>
+          <div className="row" aria-label="Generation capacity settings">
+            <label>Profile{' '}
+              <select
+                aria-label="Generation profile"
+                value={draftSettings.profile}
+                onChange={(e) => {
+                  const prof = GENERATION_PROFILES[e.target.value];
+                  if (prof) setDraftSettings({ ...prof });
+                }}
+              >
+                {Object.values(GENERATION_PROFILES).map((prof) => (
+                  <option key={prof.profile} value={prof.profile}>{prof.profile}</option>
+                ))}
+              </select>
+            </label>
+            {(['width', 'height', 'steps', 'maxConcurrent'] as const).map((k) => (
+              <label key={k}>{k}{' '}
+                <input
+                  type="number"
+                  aria-label={`Generation ${k}`}
+                  style={{ width: 64 }}
+                  value={draftSettings[k]}
+                  min={k === 'width' || k === 'height' ? 64 : 1}
+                  max={k === 'width' || k === 'height' ? 2048 : k === 'steps' ? 40 : 2}
+                  step={k === 'width' || k === 'height' ? 8 : 1}
+                  onChange={(e) => setDraftSettings((d) => ({ ...d, [k]: Number(e.target.value) }))}
+                />
+              </label>
+            ))}
+            <button type="button" onClick={applySettings}>Apply settings</button>
           </div>
           <p id="status" role="status">{status}</p>
         </section>

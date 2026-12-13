@@ -110,7 +110,7 @@ export function createComfyClient(options = {}) {
     }
   }
 
-  function buildWorkflow(template, { positivePrompt, negativePrompt, width, height, seed }) {
+  function buildWorkflow(template, { positivePrompt, negativePrompt, width, height, seed, steps }) {
     const workflow = structuredClone(template);
     const setInput = (nodeId, key, value) => {
       const node = workflow[nodeId];
@@ -124,14 +124,15 @@ export function createComfyClient(options = {}) {
     setInput(nodes.positive, 'text', positivePrompt);
     setInput(nodes.negative, 'text', negativePrompt ?? '');
     setInput(nodes.seed, 'seed', seed);
+    if (steps !== undefined) setInput(nodes.seed, 'steps', steps);
     setInput(nodes.latent, 'width', width);
     setInput(nodes.latent, 'height', height);
     return workflow;
   }
 
-  async function generate({ mode, positivePrompt, negativePrompt, width, height, seed }) {
+  async function runGenerate({ mode, positivePrompt, negativePrompt, width, height, seed, steps }) {
     const template = await loadWorkflow(mode);
-    const workflow = buildWorkflow(template, { positivePrompt, negativePrompt, width, height, seed });
+    const workflow = buildWorkflow(template, { positivePrompt, negativePrompt, width, height, seed, steps });
 
     const submitted = await fetchJson('/prompt', { method: 'POST', body: { prompt: workflow } });
     if (!submitted.res.ok || !submitted.data?.prompt_id) {
@@ -192,6 +193,33 @@ export function createComfyClient(options = {}) {
       sourceFilename: image.filename,
       mode,
     };
+  }
+
+  // Concurrency semaphore: at most `maxConcurrent` generations run at once
+  // (hard cap 2, suited to an 8 GiB VRAM GPU); extra calls queue in order.
+  let active = 0;
+  let waiters = [];
+  async function acquire(limit) {
+    const max = Math.max(1, Math.min(2, Number.isFinite(limit) ? Math.floor(limit) : 1));
+    while (active >= max) {
+      await new Promise((resolve) => waiters.push(resolve));
+    }
+    active += 1;
+  }
+  function release() {
+    active = Math.max(0, active - 1);
+    const pending = waiters;
+    waiters = [];
+    pending.forEach((resolve) => resolve());
+  }
+
+  async function generate(args) {
+    await acquire(args.maxConcurrent);
+    try {
+      return await runGenerate(args);
+    } finally {
+      release();
+    }
   }
 
   return { health, loadWorkflow, buildWorkflow, generate, baseUrl, checkpoint, nodes };
