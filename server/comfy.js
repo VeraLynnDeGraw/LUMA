@@ -95,13 +95,19 @@ export function createComfyClient(options = {}) {
   }
 
   async function loadWorkflow(mode) {
-    const fileMode = mode === 'custom' ? 'realistic' : mode;
-    const file = path.join(workflowsDir, `${fileMode}.json`);
+    const file = path.join(workflowsDir, `${mode}.json`);
     let raw;
     try {
       raw = await readFile(file, 'utf8');
     } catch {
-      throw upstreamError(500, `Missing ComfyUI workflow template: workflows/${fileMode}.json`);
+      // Neutral/open mode falls back to the realistic template only if its
+      // own template (workflows/custom.json) has been removed.
+      if (mode !== 'custom') {
+        throw upstreamError(500, `Missing ComfyUI workflow template: workflows/${mode}.json`);
+      }
+      raw = await readFile(path.join(workflowsDir, 'realistic.json'), 'utf8').catch(() => {
+        throw upstreamError(500, 'Missing ComfyUI workflow templates: workflows/custom.json and workflows/realistic.json');
+      });
     }
     try {
       return JSON.parse(raw);

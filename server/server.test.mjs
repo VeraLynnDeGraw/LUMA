@@ -414,6 +414,13 @@ test('comfy client submits workflow, polls history, downloads image (stub ComfyU
     assert.equal(submitted.prompt['4'].inputs.ckpt_name, 'test-ckpt.safetensors');
     assert.equal(submitted.prompt['5'].inputs.width, 512);
     assert.equal(submitted.prompt['3'].inputs.steps, 20, 'steps injected into KSampler');
+
+    const customOut = await client.generate({
+      mode: 'custom', positivePrompt: 'a plain lighthouse scene', negativePrompt: '', width: 512, height: 512, seed: 11,
+    });
+    assert.equal(customOut.mode, 'custom');
+    assert.equal(submitted.prompt['6'].inputs.text, 'a plain lighthouse scene', 'custom mode adds no style words to the prompt');
+    assert.equal(submitted.prompt['9'].inputs.filename_prefix, 'luma_custom', 'custom mode uses workflows/custom.json');
   } finally {
     await close(stubComfy);
   }

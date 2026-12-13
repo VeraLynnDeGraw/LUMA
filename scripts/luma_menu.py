@@ -232,7 +232,7 @@ def new_state():
     return {
         "entries": [],      # [role, text]; role in You / LUMA / System / $
         "history": [],      # successful user/assistant turns for the API
-        "mode": MODES[0] if MODES else "realistic",
+        "mode": "custom" if "custom" in MODES else (MODES[0] if MODES else "custom"),
         "input": "",
         "top": 0,
         "follow": True,

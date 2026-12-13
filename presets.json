@@ -20,7 +20,7 @@
     {
       "id": "custom",
       "label": "Custom",
-      "instruction": "Style - custom: open planning with no preset framing. Plan freely from the user's idea without imposing a house style."
+      "instruction": "Open planning: respond naturally to the user's plain description. Do not add any preset style, genre, camera/lens, lighting or texture framing unless the user explicitly asks for it."
     }
   ],
   "agents": [

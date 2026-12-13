@@ -71,7 +71,12 @@ export default function App() {
   const [msg, setMsg] = useState('');
   // Active image-planning style (matches scripts/luma_menu.py modes). Session-only:
   // it shapes the outbound system prompt and is never stored in the project.
-  const [imageMode, setImageMode] = useState<string>(IMAGE_PLAN_PRESETS[0]?.id ?? 'realistic');
+  // Default to the open/tag-free Custom preset: plain scene descriptions pass
+  // through without style buzzwords unless the user explicitly picks a preset.
+  const [imageMode, setImageMode] = useState<string>(() =>
+    IMAGE_PLAN_PRESETS.some((pr) => pr.id === 'custom') ? 'custom' : (IMAGE_PLAN_PRESETS[0]?.id ?? 'custom'),
+  );
+  const [selectedGenId, setSelectedGenId] = useState<string | null>(null);
   const [tab, setTab] = useState<'canvas' | 'files' | 'code'>('canvas');
   const [health, setHealth] = useState<LumaHealth | null>(null);
   const [generations, setGenerations] = useState<Generation[]>([]);
@@ -580,6 +585,7 @@ export default function App() {
 
   if (!current) return null;
   const visibleEphemeral = ephemeral.filter((l) => l.projectKey === current.key);
+  const selectedGen = generations.find((g) => g.id === selectedGenId) ?? null;
 
   return (
     <div className="app">
@@ -755,13 +761,48 @@ export default function App() {
           <input type="radio" name="t" id="t3" checked={tab === 'code'} onChange={() => setTab('code')} /><label htmlFor="t3">Code</label>
           <div className="view v1">
             {generations.length > 0 ? (
-              <div className="gallery">
-                {generations.map((g) => (
-                  <figure key={g.id} className="gallery-item">
-                    <img src={g.imageUrl} alt={g.positivePrompt} />
-                    <figcaption>{g.mode} · seed {g.seed} · {new Date(g.createdAt).toLocaleString()}</figcaption>
-                  </figure>
-                ))}
+              <div style={{ width: '100%' }}>
+                {selectedGen && (
+                  <div className="preview">
+                    <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+                      <button type="button" onClick={() => setSelectedGenId(null)}>← Back to gallery</button>
+                      <span>
+                        {selectedGen.mode} · seed {selectedGen.seed} · {selectedGen.width}x{selectedGen.height}
+                        {selectedGen.steps ? ` · ${selectedGen.steps} steps` : ''} · {new Date(selectedGen.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <img className="preview-img" src={selectedGen.imageUrl} alt={selectedGen.positivePrompt} />
+                    <div className="preview-meta">
+                      <p><b>Prompt:</b> {selectedGen.positivePrompt}</p>
+                      {selectedGen.negativePrompt && <p><b>Negative:</b> {selectedGen.negativePrompt}</p>}
+                      <p>
+                        <small>{selectedGen.filename} · </small>
+                        <a href={selectedGen.imageUrl} target="_blank" rel="noreferrer">Open full size</a>
+                      </p>
+                    </div>
+                  </div>
+                )}
+                <div className="gallery">
+                  {generations.map((g) => (
+                    <figure
+                      key={g.id}
+                      className={`gallery-item${g.id === selectedGenId ? ' selected' : ''}`}
+                      title="Click to preview large"
+                      onClick={() => setSelectedGenId(g.id)}
+                    >
+                      <img src={g.imageUrl} alt={g.positivePrompt} />
+                      <figcaption>
+                        {g.mode} · seed {g.seed} · {new Date(g.createdAt).toLocaleDateString()}{' '}
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); setSelectedGenId(g.id); }}
+                        >
+                          View large
+                        </button>
+                      </figcaption>
+                    </figure>
+                  ))}
+                </div>
               </div>
             ) : (
               'No image yet.'
@@ -771,8 +812,8 @@ export default function App() {
             <div>
               <p><b>Workflows</b></p>
               <ul>
-                {IMAGE_PLAN_PRESETS.filter((pr) => pr.id !== 'custom').map((pr) => (
-                  <li key={pr.id}>workflows/{pr.id}.json <small>{pr.label} template (Custom uses realistic)</small></li>
+                {IMAGE_PLAN_PRESETS.map((pr) => (
+                  <li key={pr.id}>workflows/{pr.id}.json <small>{pr.label} template{pr.id === 'custom' ? ' (neutral/open)' : ''}</small></li>
                 ))}
               </ul>
               <p style={{ marginTop: 10 }}><b>Generated outputs</b></p>
@@ -809,7 +850,7 @@ export default function App() {
                 width: generations[0].width,
                 height: generations[0].height,
                 seed: generations[0].seed,
-                workflow: `workflows/${generations[0].mode === 'custom' ? 'realistic' : generations[0].mode}.json`,
+                workflow: `workflows/${generations[0].mode}.json`,
                 image: generations[0].imageUrl,
               }, null, 2)}</pre>
             ) : (
