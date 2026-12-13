@@ -1,0 +1,19 @@
+/* Ported verbatim from reference/luma-design.html (lines 7-24). */
+:root{color-scheme:dark;--bg:#130a2e;--panel:#1f1247;--accent:#8a5cf6;--glow:#ffe3b0;--text:#f3eeff;--line:color-mix(in srgb,var(--accent) 45%,transparent)}
+*{box-sizing:border-box;margin:0}
+body{background:radial-gradient(circle at 60% -10%,color-mix(in srgb,var(--accent) 35%,var(--bg)),var(--bg) 60%) fixed;color:var(--text);font:14px/1.5 system-ui,sans-serif}
+.app{display:grid;grid-template-columns:320px minmax(0,1fr) 260px;gap:14px;padding:14px;min-height:100vh}
+.panel{background:color-mix(in srgb,var(--panel) 88%,transparent);border:1px solid var(--line);border-radius:16px;padding:14px}
+.col{display:flex;flex-direction:column;gap:14px;min-width:0}
+h1{font:400 34px Georgia,serif;letter-spacing:.18em;text-align:center}
+h2{font:400 18px Georgia,serif;margin-bottom:8px}
+button,select,input,.file{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:6px 10px;font:inherit;cursor:pointer}
+.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+input[type=color]{width:42px;height:32px;padding:2px}
+.tabs input{position:absolute;opacity:0}.tabs label{display:inline-block;padding:6px 16px;border-bottom:2px solid transparent;cursor:pointer}
+.tabs input:checked+label{border-color:var(--accent)}.tabs input:focus-visible+label{outline:2px solid var(--glow)}
+.view{display:none;min-height:340px;margin-top:12px;border:1px dashed var(--line);border-radius:12px;place-content:center;text-align:center;padding:20px}
+#t1:checked~.v1,#t2:checked~.v2,#t3:checked~.v3{display:grid}
+#bunny{cursor:pointer;overflow:visible;flex:none}.ear{transform-origin:59px 60px;transition:transform .35s}
+@media(max-width:900px){.app{grid-template-columns:1fr}}
+#settings summary{list-style:none;cursor:pointer;opacity:.45;font-size:18px;width:max-content}#settings summary::-webkit-details-marker{display:none}#settings summary:hover,#settings summary:focus-visible,#settings[open] summary{opacity:1}
